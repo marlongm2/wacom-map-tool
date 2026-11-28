@@ -1,0 +1,268 @@
+#!/usr/bin/python3
+"""Select an exact-aspect-ratio screen region for an OpenTabletDriver pen."""
+
+import argparse
+from fractions import Fraction
+import json
+from pathlib import Path
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+
+def run(*command):
+    result = subprocess.run(
+        command, capture_output=True, text=True, timeout=8,
+        env={**os.environ, "LC_ALL": "C"},
+    )
+    if result.returncode:
+        detail = (result.stderr or result.stdout).strip().splitlines()
+        raise RuntimeError(f"{' '.join(command[:2])} failed"
+                           + (f" ({detail[0]})." if detail else "."))
+    return result.stdout
+
+
+def live_settings(path):
+    path.unlink(missing_ok=True)
+    run("otd", "savesettings", str(path))
+    if not path.is_file():
+        raise RuntimeError("OpenTabletDriver did not return its settings. Check that its daemon is running.")
+    return json.loads(path.read_text())
+
+
+def profile(settings, tablet=None):
+    profiles = settings["Profiles"]
+    if tablet is None:
+        if len(profiles) == 1:
+            return profiles[0]
+        names = ", ".join(str(item["Tablet"]) for item in profiles)
+        raise RuntimeError(f"Choose a configured tablet with --tablet NAME. Profiles: {names or 'none'}.")
+    for item in profiles:
+        if item["Tablet"] == tablet:
+            return item
+    raise RuntimeError(f"OpenTabletDriver has no profile named {tablet!r}.")
+
+
+def tablet_ratio(area):
+    ratio = Fraction(str(area["Width"])) / Fraction(str(area["Height"]))
+    if ratio <= 0:
+        raise ValueError("The tablet area must have positive dimensions.")
+    rotation = area["Rotation"] % 360
+    if rotation in (90, 270):
+        return 1 / ratio
+    if rotation not in (0, 180):
+        raise ValueError("Set the tablet rotation to a multiple of 90° for an exact rectangular mapping.")
+    return ratio
+
+
+def monitors():
+    output = run("xrandr", "--listactivemonitors")
+    bounds = []
+    for width, height, x, y in re.findall(
+        r"(\d+)/\d+x(\d+)/\d+([+-]\d+)([+-]\d+)", output
+    ):
+        x, y, width, height = map(int, (x, y, width, height))
+        bounds.append((x, y, x + width, y + height))
+    if not bounds:
+        raise RuntimeError("No active X11 monitors were found.")
+    return bounds
+
+
+def rectangle(anchor, pointer, bounds, ratio):
+    x, y = anchor
+    end_x, end_y = pointer
+    left, top, right, bottom = bounds
+    end_x = min(right, max(left, end_x))
+    end_y = min(bottom, max(top, end_y))
+    step_x, step_y = ratio.numerator, ratio.denominator
+    count = min(abs(end_x - x) // step_x, abs(end_y - y) // step_y)
+    width, height = count * step_x, count * step_y
+    return x - (width if end_x < x else 0), y - (height if end_y < y else 0), width, height
+
+
+def select_region(tablet, ratio, displays):
+    # XRandR and OpenTabletDriver use X11 pixels, even on HiDPI displays.
+    os.environ["GDK_SCALE"] = "1"
+    os.environ["GDK_BACKEND"] = "x11"
+    try:
+        import gi
+        gi.require_version("Gtk", "3.0")
+        gi.require_version("Gdk", "3.0")
+        gi.require_version("PangoCairo", "1.0")
+        gi.require_foreign("cairo")
+        from gi.repository import Gdk, Gtk, PangoCairo
+        import cairo
+    except (ImportError, ValueError) as error:
+        raise RuntimeError("Install python3-gi-cairo and gir1.2-gtk-3.0 to open the selector.") from error
+
+    if not Gtk.init_check()[0]:
+        raise RuntimeError("Could not open the X11 display.")
+    screen = Gdk.Screen.get_default()
+    visual = screen.get_rgba_visual()
+    if visual is None or not screen.is_composited():
+        raise RuntimeError("The transparent selector needs an X11 desktop compositor.")
+    if not any(ratio.numerator <= r - l and ratio.denominator <= b - t for l, t, r, b in displays):
+        raise RuntimeError("The exact tablet ratio cannot fit on an active monitor in whole pixels.")
+
+    window = Gtk.Window(type=Gtk.WindowType.POPUP)
+    window.set_visual(visual)
+    window.set_app_paintable(True)
+    window.move(0, 0)
+    desktop = screen.get_root_window()
+    window.set_default_size(desktop.get_width(), desktop.get_height())
+    window.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK
+                      | Gdk.EventMask.POINTER_MOTION_MASK)
+
+    selection = preview = anchor = bounds = None
+    seat = window.get_display().get_default_seat()
+    _, pointer_x, pointer_y = seat.get_pointer().get_position()
+
+    def monitor_at(x, y):
+        return next((box for box in displays if box[0] <= x < box[2] and box[1] <= y < box[3]), None)
+
+    left, top, right, _ = monitor_at(pointer_x, pointer_y) or displays[0]
+    hint = f"{tablet} · {ratio.numerator}:{ratio.denominator} · Drag to select · Esc to cancel"
+
+    def paint(widget, context):
+        context.set_operator(cairo.OPERATOR_CLEAR)
+        context.paint()
+        context.set_operator(cairo.OPERATOR_OVER)
+        if preview:
+            x, y, width, height = preview
+            context.rectangle(x, y, width, height)
+            context.set_source_rgb(0.04, 0.08, 0.13)
+            context.set_line_width(5)
+            context.stroke_preserve()
+            context.set_source_rgb(0.49, 0.97, 1)
+            context.set_line_width(2)
+            context.stroke()
+        elif anchor is None:
+            layout = widget.create_pango_layout(hint)
+            width, height = layout.get_pixel_size()
+            x, y = (left + right - width) // 2, top + 24
+            context.set_source_rgba(0.04, 0.08, 0.13, 0.92)
+            context.rectangle(x - 12, y - 8, width + 24, height + 16)
+            context.fill()
+            context.set_source_rgb(1, 1, 1)
+            context.move_to(x, y)
+            PangoCairo.show_layout(context, layout)
+        return True
+
+    def cancel_on_escape(widget, event):
+        if event.keyval == Gdk.KEY_Escape:
+            Gtk.main_quit()
+
+    def start(widget, event):
+        nonlocal anchor, bounds
+        if event.button == 3:
+            Gtk.main_quit()
+        elif event.button == 1:
+            anchor = int(event.x_root), int(event.y_root)
+            bounds = monitor_at(*anchor)
+            window.queue_draw()
+
+    def update_preview(widget, event):
+        nonlocal preview
+        if bounds is not None:
+            region = rectangle(anchor, (int(event.x_root), int(event.y_root)), bounds, ratio)
+            preview = region if region[2] and region[3] else None
+            window.queue_draw()
+
+    def finish(widget, event):
+        nonlocal selection, anchor, bounds
+        if event.button == 1:
+            update_preview(widget, event)
+            selection = preview
+            anchor = bounds = None
+            if selection:
+                Gtk.main_quit()
+            else:
+                window.queue_draw()
+
+    window.connect("draw", paint)
+    window.connect("key-press-event", cancel_on_escape)
+    window.connect("button-press-event", start)
+    window.connect("motion-notify-event", update_preview)
+    window.connect("button-release-event", finish)
+    window.show()
+    cursor = Gdk.Cursor.new_from_name(window.get_display(), "crosshair")
+    try:
+        status = seat.grab(window.get_window(), Gdk.SeatCapabilities.ALL_POINTING
+                           | Gdk.SeatCapabilities.KEYBOARD, False, cursor, None, None)
+        if status != Gdk.GrabStatus.SUCCESS:
+            raise RuntimeError("Could not capture input for the selector. Try running wacom-map again.")
+        try:
+            Gtk.main()
+        finally:
+            seat.ungrab()
+    finally:
+        window.destroy()
+    return selection
+
+
+MAPPING_KEYS = ("Display", "EnableClipping", "LockAspectRatio")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tablet", metavar="NAME", help="OpenTabletDriver profile name")
+    parser.add_argument("--reset", action="store_true", help="restore the saved display mapping")
+    args = parser.parse_args()
+    if os.environ.get("XDG_SESSION_TYPE") == "wayland" or not os.environ.get("DISPLAY"):
+        raise RuntimeError("Run wacom-map from a Linux X11 desktop session.")
+
+    with tempfile.TemporaryDirectory(prefix="wacom-map-") as directory:
+        scratch = Path(directory) / "live.json"
+        current = live_settings(scratch)
+        selected = profile(current, args.tablet)
+        tablet = selected["Tablet"]
+        mode = selected["OutputMode"]["Path"]
+        area = selected["AbsoluteModeSettings"]
+
+        if args.reset:
+            default_config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+            config = Path(os.environ.get("OTD_APPDATA") or default_config / "OpenTabletDriver")
+            saved = profile(json.loads((config / "settings.json").read_text()), tablet)
+            mapping = {key: saved["AbsoluteModeSettings"][key] for key in MAPPING_KEYS}
+        else:
+            if mode not in ("OpenTabletDriver.Desktop.Output.LinuxArtistMode",
+                            "OpenTabletDriver.Desktop.Output.AbsoluteMode"):
+                raise RuntimeError("Select Artist Mode or Absolute Mode in OpenTabletDriver first.")
+            displays = monitors()
+            region = select_region(tablet, tablet_ratio(area["Tablet"]), displays)
+            if region is None:
+                return
+            if displays != monitors():
+                raise RuntimeError("The monitor layout changed during selection. Run wacom-map again.")
+            x, y, width, height = region
+            mapping = {
+                "Display": {"Width": width, "Height": height, "X": x + width / 2,
+                            "Y": y + height / 2, "Rotation": 0},
+                "EnableClipping": True,
+                "LockAspectRatio": False,
+            }
+            current = live_settings(scratch)
+            selected = profile(current, tablet)
+            if (selected["OutputMode"]["Path"] != mode
+                    or selected["AbsoluteModeSettings"]["Tablet"] != area["Tablet"]):
+                raise RuntimeError("The tablet setup changed during selection. Run wacom-map again.")
+
+        selected["AbsoluteModeSettings"].update(mapping)
+        scratch.write_text(json.dumps(current))
+        run("otd", "loadsettings", str(scratch))
+        actual = profile(live_settings(scratch), tablet)["AbsoluteModeSettings"]
+        if any(actual[key] != mapping[key] for key in MAPPING_KEYS):
+            raise RuntimeError("OpenTabletDriver did not confirm the requested mapping.")
+        if args.reset:
+            print(f"Restored the saved display mapping for {tablet}.")
+        else:
+            print(f"Mapped {tablet} to {width} × {height} px at ({x}, {y}).")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, RuntimeError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
+        sys.exit(f"wacom-map: {error}")

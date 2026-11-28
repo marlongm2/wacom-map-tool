@@ -16,4 +16,3 @@ Run `./wacom-map` from this directory, or add the executable to your Bash path w
 mkdir -p ~/.local/bin
 ln -s "$PWD/wacom-map" ~/.local/bin/wacom-map
 ```
-# wacom-screen-mapping-tool-ubuntu
